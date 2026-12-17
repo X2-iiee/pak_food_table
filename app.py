@@ -1,4 +1,5 @@
 import os
+import io
 import glob
 import streamlit as st
 from pypdf import PdfReader
@@ -56,13 +57,12 @@ def find_local_pdf() -> str | None:
     return pdfs[0] if pdfs else None
 
 
-def extract_text_from_pdf(pdf_path_or_file) -> list[dict]:
-    """Extract text page by page from PDF and return page metadata."""
-    reader = PdfReader(pdf_path_or_file)
+def extract_text_from_pdf(pdf_bytes: bytes) -> list[dict]:
+    """Extract text page by page from raw PDF bytes."""
+    reader = PdfReader(io.BytesIO(pdf_bytes))
     pages = []
     for i, page in enumerate(reader.pages):
-        text = page.extract_text() or ""
-        text = text.strip()
+        text = (page.extract_text() or "").strip()
         if text:
             pages.append({"page": i + 1, "text": text})
     return pages
@@ -92,11 +92,12 @@ def load_embedding_model():
     return SentenceTransformer(EMBEDDING_MODEL_NAME)
 
 
-@st.cache_resource(show_spinner="Reading PDF & building FAISS embeddings on startup...")
-def build_vector_store(pdf_source, _embed_model):
-    pages = extract_text_from_pdf(pdf_source)
+@st.cache_resource(show_spinner="Reading PDF & building FAISS embeddings...")
+def build_vector_store(pdf_bytes: bytes, file_id: str, _embed_model):
+    pages = extract_text_from_pdf(pdf_bytes)
     if not pages:
-        return None, []
+        return None, [], "no_text"
+
     chunks = chunk_pages(pages)
     texts = [c["text"] for c in chunks]
     embeddings = _embed_model.encode(texts, show_progress_bar=False, convert_to_numpy=True)
@@ -106,7 +107,7 @@ def build_vector_store(pdf_source, _embed_model):
     dimension = embeddings.shape[1]
     index = faiss.IndexFlatIP(dimension)  # Cosine similarity via normalized inner product
     index.add(embeddings)
-    return index, chunks
+    return index, chunks, "ok"
 
 
 def retrieve_context(query: str, index, chunks: list[dict], embed_model, top_k: int = TOP_K) -> list[dict]:
@@ -198,14 +199,20 @@ embed_model = load_embedding_model()
 
 index = None
 chunks = []
+status = None
 
 if uploaded_pdf is not None:
-    index, chunks = build_vector_store(uploaded_pdf, embed_model)
+    pdf_bytes = uploaded_pdf.getvalue()
+    index, chunks, status = build_vector_store(pdf_bytes, uploaded_pdf.name, embed_model)
 elif local_pdf is not None:
-    index, chunks = build_vector_store(local_pdf, embed_model)
+    with open(local_pdf, "rb") as f:
+        pdf_bytes = f.read()
+    index, chunks, status = build_vector_store(pdf_bytes, local_pdf, embed_model)
 
-if index is not None:
+if status == "ok":
     st.sidebar.success(f"FAISS Ready: {len(chunks)} chunks indexed")
+elif status == "no_text":
+    st.sidebar.error("PDF uploaded, but no selectable text was found (it may be a scanned/image PDF).")
 
 # -------------------------------------------------
 # Chat Interface
@@ -224,6 +231,9 @@ for msg in st.session_state.messages:
 if prompt := st.chat_input("e.g., Compare protein and iron in chickpeas vs. lentils per 100g"):
     if not api_key:
         st.error("Please add your `GROQ_API_KEY` in the sidebar or Streamlit Secrets.")
+        st.stop()
+    if status == "no_text":
+        st.error("The uploaded PDF contains no selectable text (likely scanned images). Please use a text-based PDF or add OCR.")
         st.stop()
     if index is None:
         st.error("Please add the Pakistan Food Composition Table PDF to the repo or upload it in the sidebar.")
